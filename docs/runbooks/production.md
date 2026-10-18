@@ -16,13 +16,30 @@
 | `nginx/conf.d/default.conf` | `/` 与 `/api/` 分流、SSE 和上传配置 |
 | `nginx/ssl/` | 服务器单独上传的域名证书链和私钥，只读挂载，不提交 Git |
 
-API/Celery 的 Compose 配置没有 `environment`。数据服务沿用已有配置。Celery 覆盖文件只保存与进程有关的差异，数据库、Redis、模型供应商等公共设置仍只维护一份。
+API/Celery 通过 `env_file` 加载应用配置，并由 Compose 的 `environment` 显式覆盖生产资源参数：API 使用 1 个 `gthread` worker、8 个线程，Celery 使用 1 个 prefork 子进程，两者关闭 SQL 详细日志。`environment` 优先于 `env_file`，因此旧环境文件中的多 worker 或 `SQLALCHEMY_ECHO=True` 不会覆盖这些设置。数据库、Redis、模型供应商等公共设置仍只维护一份。
 
 只有入口 Nginx 发布宿主机 `80:80` 和 `443:443`，80 使用 308 重定向到固定域名的 HTTPS 地址，保留请求方法、路径和查询参数。HTTPS 的 `/` 转发到 `llmops-web:3000`，前端容器内的 Nginx 提供静态文件与 Vue 路由回退；`/api/` 转发到 `llmops-api:5001`，去掉 `/api/` 前缀，例如 `/api/apps` 到达 Flask 时为 `/apps`。TLS 在入口 Nginx 终止，内部代理继续使用 HTTP，并通过 `X-Forwarded-Proto: https` 传递入口协议。API、前端和数据服务均不发布宿主机端口。
 
 Compose 将前端构建参数 `WEB_API_BASE_URL` 固定为 `/api`，浏览器通过同一地址访问页面和 API。服务器根目录 `.env` 中旧的 `WEB_API_BASE_URL` 已不参与生产构建，可删除。Vite 在构建时写入这个地址，升级到本配置时必须重建前端镜像。
 
 API 代理关闭响应缓冲和压缩，保留 SSE 逐段传输；读取超时为相邻两次上游读取之间的 600 秒，不是整个会话时长。上传请求上限为 20 MiB，为后端 15 MiB 文件限制留出 multipart 开销。上游使用 Docker DNS 动态解析，重建 API/前端容器后会刷新地址。动态解析配置要求 Nginx 1.27.3 或更新版本，入口使用 `nginx:stable-alpine`。
+
+## 内存与前端加载优化
+
+生产进程数固定在 `compose.prod.yaml` 中，避免每个 API worker 分别导入重型 Python 依赖、后续分别加载嵌入模型。线程共享同一进程内的服务；这不代表 CPU 密集任务可以无限并发。Celery 保留单 prefork 子进程，避免修改任务池行为。
+
+`llmops-web/nginx.conf` 为带内容哈希的 `/assets/` 设置一年 immutable 缓存，缺失资源返回 404；首页和 Vue 路由回退使用 `Cache-Control: no-cache` 重新验证，避免缓存旧 HTML。只在前端静态服务启用 gzip，API/SSE 的关闭压缩和缓冲设置保持不变。Cloudflare 可继续按边缘策略使用 Brotli 或其他编码。
+
+应用这些配置会重建 API/Celery/前端容器，应在没有进行中的流式对话和索引任务时执行：
+
+```bash
+docker compose -f compose.prod.yaml build llmops-web
+docker compose -f compose.prod.yaml up -d --no-deps llmops-api llmops-celery llmops-web
+```
+
+后端仅改变容器环境变量，无需重建 API 镜像；只执行 `restart` 不会应用新的环境变量。前端 Nginx 配置打包在镜像内，因此需要先构建前端。若镜像构建失败，先解决构建错误，不要继续部署。以上命令不重建数据库、Redis、Weaviate 或 Tunnel。
+
+部署后检查 `docker compose -f compose.prod.yaml ps` 和 `docker stats --no-stream`，对比 API 内存，并验证页面、流式对话、停止生成、检索与文档入库。观察任务峰值后再调整 Docker Desktop 内存上限，不要先给模型和文档处理容器设置过低的硬限制。常规并发响应与模型加载峰值需要实际验证，不能用空闲内存代替。
 
 ## 品牌重命名与现有部署
 

@@ -46,6 +46,13 @@ services:
     restart: unless-stopped
     env_file:
       - ./llmops-api/.env
+    # 显式覆盖旧 env_file 配置，避免多个进程重复加载重型依赖和模型。
+    # Agent/SSE 队列在进程内，生产环境保持一个 worker。
+    environment:
+      SERVER_WORKER_AMOUNT: '1'
+      SERVER_WORKER_CLASS: gthread
+      SERVER_THREAD_AMOUNT: '8'
+      SQLALCHEMY_ECHO: 'False'
     expose:
       - '5001'
     volumes:
@@ -70,6 +77,10 @@ services:
     env_file:
       - ./llmops-api/.env
       - ./llmops-api/.env.celery
+    environment:
+      CELERY_WORKER_CLASS: prefork
+      CELERY_WORKER_AMOUNT: '1'
+      SQLALCHEMY_ECHO: 'False'
     volumes:
       - ./volumes/app/storage:/app/storage
       - ./volumes/app/embeddings:/app/internal/core/embeddings

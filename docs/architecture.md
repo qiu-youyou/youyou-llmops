@@ -60,7 +60,7 @@ HTTP 请求、Celery 任务、索引工作线程和 Agent 检索工具各自在�
 
 ## 配置与密钥
 
-生产 Compose 中 `llmops-api` 与 `llmops-celery` 共用后端镜像和 `docker/entrypoint.sh`。两者通过 `env_file` 加载 `llmops-api/.env`，Celery 再加载 `llmops-api/.env.celery` 覆盖 `MODE=celery`。API 默认一个 Gunicorn `gthread` worker；Celery 默认一个 prefork 子进程。日志/运行缓存和本地嵌入模型分别绑定到共享宿主机目录 `volumes/app/storage` 与 `volumes/app/embeddings`。独立的 `llmops-nginx` 发布 80 与 443，将 HTTP 重定向到 `https://llmops.qiuyouyou.cn`，在 HTTPS 入口终止 TLS；证书从宿主机 `nginx/ssl/` 只读挂载。HTTPS 的 `/` 转发到前端静态服务 `llmops-web:3000`，`/api/` 去掉前缀后转发到 `llmops-api:5001`；前端构建时 API 地址固定为 `/api`。应用和数据服务只在 Compose 网络内通信。配置位置与启动步骤见 [生产部署说明](runbooks/production.md)。
+生产 Compose 中 `llmops-api` 与 `llmops-celery` 共用后端镜像和 `docker/entrypoint.sh`。两者通过 `env_file` 加载 `llmops-api/.env`，Celery 再加载 `llmops-api/.env.celery` 覆盖 `MODE=celery`。Compose 的 `environment` 覆盖旧环境文件中的进程参数：API 固定一个 Gunicorn `gthread` worker、8 个线程；Celery 固定一个 prefork 子进程；两者关闭 SQL 详细日志。前端静态服务对带哈希的资源启用长期缓存与 gzip，首页重新验证缓存。日志/运行缓存和本地嵌入模型分别绑定到共享宿主机目录 `volumes/app/storage` 与 `volumes/app/embeddings`。独立的 `llmops-nginx` 发布 80 与 443，将 HTTP 重定向到 `https://llmops.qiuyouyou.cn`，在 HTTPS 入口终止 TLS；证书从宿主机 `nginx/ssl/` 只读挂载。HTTPS 的 `/` 转发到前端静态服务 `llmops-web:3000`，`/api/` 去掉前缀后转发到 `llmops-api:5001`；前端构建时 API 地址固定为 `/api`。应用和数据服务只在 Compose 网络内通信。配置位置与启动步骤见 [生产部署说明](runbooks/production.md)。
 
 配置由 Flask Factory 从环境变量加载。只有 `.env.example` 可作为配置项参考；Codex 不应读取或输出 `.env`。当前尚未建立 CI，测试会继承本地配置，因此运行测试前要确认不会连接生产资源或调用付费模型。
 
