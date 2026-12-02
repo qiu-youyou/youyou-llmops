@@ -10,7 +10,7 @@ import LoginForm from './components/LoginForm.vue'
       <div class="story-main">
         <p class="eyebrow">IDEAS INTO INTELLIGENCE</p>
         <h1>让想法<br />拥有行动力。</h1>
-        <p>连接模型与知识，编排每一个步骤。<br />在一个清晰的工作空间，让 AI 真正为你工作。</p>
+        <p>连接模型与知识，编排每一个步骤。</p>
         <div class="story-flow">
           <span>知识</span><i>→</i><strong>Youyou</strong><i>→</i><span>行动</span>
         </div>
