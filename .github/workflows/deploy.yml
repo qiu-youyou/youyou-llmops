@@ -1,0 +1,219 @@
+name: Deploy youyou-llmops
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: youyou-llmops-deploy
+      cancel-in-progress: false
+    env:
+      TZ: Asia/Shanghai
+      PUBLIC_URL: https://llmops.qiuyouyou.cn
+
+    steps:
+      - name: Record deployment start
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Deployments must be triggered from main.' >&2
+            exit 1
+          fi
+          start_time=$(date +%s)
+          printf 'START_TIME=%s\n' "$start_time" >> "$GITHUB_ENV"
+          date -d "@$start_time" '+Deployment started at %Y-%m-%d %H:%M:%S %Z'
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:llmops-deploy
+          ping: ${{ vars.DEPLOY_SSH_HOST }}
+          use-cache: 'false'
+
+      - name: Build and deploy on MacBook
+        shell: bash
+        env:
+          SSH_HOST: ${{ vars.DEPLOY_SSH_HOST }}
+          SSH_USER: ${{ vars.DEPLOY_SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          : "${SSH_HOST:?Set DEPLOY_SSH_HOST}"
+          : "${SSH_USER:?Set DEPLOY_SSH_USER}"
+          : "${SSH_PRIVATE_KEY:?Set DEPLOY_SSH_PRIVATE_KEY}"
+          : "${SSH_KNOWN_HOSTS:?Set DEPLOY_SSH_KNOWN_HOSTS}"
+
+          umask 077
+          key_file="$RUNNER_TEMP/llmops-deploy-key"
+          known_hosts="$RUNNER_TEMP/llmops-known-hosts"
+          trap 'rm -f "$key_file" "$known_hosts"' EXIT
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$key_file"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$known_hosts"
+
+          ssh -T -F /dev/null -i "$key_file" \
+            -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+            -o "UserKnownHostsFile=$known_hosts" \
+            -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -l "$SSH_USER" -- "$SSH_HOST" '/bin/bash -s' <<'REMOTE'
+          set -e
+          export PATH="$HOME/.orbstack/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          export DOCKER_CONTEXT=orbstack
+          export GIT_TERMINAL_PROMPT=0
+
+          cd "$HOME/server/apps/youyou-llmops"
+          if [ "$(git branch --show-current)" != main ]; then
+            echo 'The deployment checkout must be on main.' >&2
+            exit 1
+          fi
+          git pull --ff-only origin main
+          local_commit=$(git rev-parse HEAD)
+          fetched_commit=$(git rev-parse FETCH_HEAD)
+          if [ "$local_commit" != "$fetched_commit" ]; then
+            echo 'The deployment checkout has local commits.' >&2
+            exit 1
+          fi
+
+          # Match the running business project and its Compose entry point.
+          export COMPOSE_FILE=compose.yaml COMPOSE_PROJECT_NAME=youyou-llmops
+          services=$(docker compose config --services)
+          required_services=(llmops-web llmops-api llmops-celery llmops-nginx)
+          for service in "${required_services[@]}"; do
+            if ! grep -Fxq "$service" <<< "$services"; then
+              printf 'Required Compose service is missing: %s\n' "$service" >&2
+              exit 1
+            fi
+          done
+          if grep -Exq 'nginx|cloudflared' <<< "$services"; then
+            echo 'The app Compose configuration must exclude the shared gateway services.' >&2
+            exit 1
+          fi
+
+          docker compose up -d --build
+          running=$(docker compose ps --status running --services)
+          for service in "${required_services[@]}"; do
+            if ! grep -Fxq "$service" <<< "$running"; then
+              printf 'Compose service is not running: %s\n' "$service" >&2
+              exit 1
+            fi
+          done
+          REMOTE
+
+      - name: Check public URL
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --max-time 10 \
+            --retry 5 --retry-delay 5 --retry-connrefused --output /dev/null "$PUBLIC_URL"
+
+      - name: Record deployment end
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          end_time=$(date +%s)
+          printf 'END_TIME=%s\n' "$end_time" >> "$GITHUB_ENV"
+          date -d "@$end_time" '+Deployment ended at %Y-%m-%d %H:%M:%S %Z'
+
+      - name: Notify Feishu (success)
+        if: ${{ success() }}
+        continue-on-error: true
+        shell: bash
+        env: &feishu_env
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          DEPLOY_STATUS: ${{ job.status }}
+        run: &notify_feishu |
+          if [[ -z "$COMMIT_MESSAGE" ]]; then
+            COMMIT_MESSAGE=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" \
+              --jq '.commit.message' 2>/dev/null) || COMMIT_MESSAGE="$GITHUB_SHA"
+            export COMMIT_MESSAGE
+          fi
+
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import hmac
+          import json
+          import os
+          import time
+          from datetime import datetime
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+
+          env = os.environ
+          webhook = env.get("FEISHU_WEBHOOK")
+          if not webhook:
+              raise SystemExit("::warning::FEISHU_WEBHOOK is missing.")
+
+          end = int(env.get("END_TIME", int(time.time())))
+          start = int(env.get("START_TIME", end))
+          started_at = datetime.fromtimestamp(start, ZoneInfo("Asia/Shanghai"))
+          minutes, seconds = divmod(max(0, end - start), 60)
+          success = env["DEPLOY_STATUS"] == "success"
+          title = "✅ youyou-llmops 部署成功通知" if success else "❌ youyou-llmops 部署失败通知"
+          content = "\n".join([
+              f"**执行分支：** {env['GITHUB_REF_NAME']}",
+              "**执行环境：** 日常环境",
+              f"**执行时间：** {started_at:%Y-%m-%d %H:%M:%S}",
+              f"**执行备注：** {env['COMMIT_MESSAGE']}",
+              f"**执行人员：** {env['GITHUB_ACTOR']}",
+              f"**运行耗时：** {minutes}分{seconds}秒",
+              f"**访问地址：** [点击访问]({env['PUBLIC_URL']})",
+          ])
+          payload = {
+              "msg_type": "interactive",
+              "card": {
+                  "config": {"wide_screen_mode": False},
+                  "header": {
+                      "title": {"tag": "plain_text", "content": title},
+                      "template": "green" if success else "red",
+                  },
+                  "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": content}}],
+              },
+          }
+          secret = env.get("FEISHU_SECRET")
+          if secret:
+              timestamp = str(int(time.time()))
+              key = f"{timestamp}\n{secret}".encode()
+              payload["timestamp"] = timestamp
+              payload["sign"] = base64.b64encode(hmac.digest(key, b"", hashlib.sha256)).decode()
+
+          try:
+              request = Request(
+                  webhook,
+                  data=json.dumps(payload, ensure_ascii=False).encode(),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              with urlopen(request, timeout=15) as response:
+                  result = json.load(response)
+          except HTTPError as error:
+              raise SystemExit(f"::warning::Feishu Webhook returned HTTP {error.code}.")
+          except (OSError, ValueError):
+              raise SystemExit("::warning::Feishu Webhook request failed or returned invalid JSON.")
+
+          code = result.get("code", result.get("StatusCode")) if isinstance(result, dict) else None
+          if type(code) is not int or code != 0:
+              detail = f" (code {code})" if type(code) is int else ""
+              raise SystemExit(f"::warning::Feishu Webhook rejected the message{detail}.")
+          print("Feishu notification sent.")
+          PY
+
+      - name: Notify Feishu (failure)
+        if: ${{ failure() }}
+        continue-on-error: true
+        shell: bash
+        env: *feishu_env
+        run: *notify_feishu
