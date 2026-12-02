@@ -84,6 +84,15 @@ jobs:
             exit 1
           fi
 
+          # Use anonymous registry access so SSH builds do not need the macOS keychain.
+          docker_host=$(docker context inspect orbstack --format '{{.Endpoints.docker.Host}}')
+          docker_config=$(mktemp -d "${TMPDIR:-/tmp}/llmops-docker-config.XXXXXXXX")
+          trap 'find "$docker_config" -depth -delete' EXIT
+          printf '%s\n' '{"auths":{"https://index.docker.io/v1/":{}}}' > "$docker_config/config.json"
+          ln -s "$HOME/.docker/cli-plugins" "$docker_config/cli-plugins"
+          unset DOCKER_CONTEXT DOCKER_AUTH_CONFIG
+          export DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config"
+
           # Match the running business project and its Compose entry point.
           export COMPOSE_FILE=compose.yaml COMPOSE_PROJECT_NAME=youyou-llmops
           services=$(docker compose config --services)
