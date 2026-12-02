@@ -1,0 +1,4 @@
+name: youyou-llmops
+
+include:
+  - ./compose.prod.yaml

@@ -12,3 +12,4 @@ docker
 docs
 scripts
 nginx/ssl
+volumes
